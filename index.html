@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>VR Launcher</title>
+<style>
+html,body{margin:0;height:100%;background:#000;color:#fff;font-family:-apple-system,sans-serif;overflow:hidden;-webkit-user-select:none;touch-action:none}
+canvas{position:fixed;inset:0;width:100%;height:100%}
+#start{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;text-align:center;padding:16px;background:#0b0d17;z-index:2}
+button{font-size:20px;padding:14px 34px;border:0;border-radius:30px;background:#4f7cff;color:#fff}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<video id="v" playsinline muted autoplay style="position:fixed;width:1px;height:1px;opacity:0"></video>
+<div id="start">
+  <h2>VR Launcher</h2>
+  <p>Turn the phone sideways. Look at an app and hold, pinch, or tap.</p>
+  <button id="go">Enter VR</button>
+  <p id="msg"></p>
+</div>
+<script>
+// Edit your apps here
+const APPS = [
+  {name:'YouTube', icon:'▶️', url:'https://m.youtube.com'},
+  {name:'Google', icon:'🔍', url:'https://www.google.com'},
+  {name:'Maps', icon:'🗺️', url:'https://maps.apple.com'},
+  {name:'TikTok', icon:'🎵', url:'https://www.tiktok.com'},
+  {name:'Music', icon:'🎧', url:'https://music.apple.com'},
+  {name:'Recenter', icon:'🎯'}
+];
+const DWELL = 1500;
+const c = document.getElementById('c'), g = c.getContext('2d');
+const v = document.getElementById('v'), msg = document.getElementById('msg');
+let ori = null, yaw0 = null, hover = -1, since = 0, fired = false;
+let hand = null, pinched = false, lastHand = 0, handState = 'loading hands…', running = false;
+
+document.getElementById('go').onclick = async () => {
+  try {
+    if (window.DeviceOrientationEvent && DeviceOrientationEvent.requestPermission) {
+      if (await DeviceOrientationEvent.requestPermission() !== 'granted') throw new Error('Motion access denied');
+    }
+    addEventListener('deviceorientation', e => { if (e.alpha !== null) ori = e; });
+    v.srcObject = await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment'}, audio:false});
+    await v.play();
+    document.getElementById('start').style.display = 'none';
+    if (!running) { running = true; requestAnimationFrame(loop); loadHands(); }
+  } catch (e) {
+    msg.textContent = 'Could not start: ' + e.message + '. Open this page over https in Safari.';
+  }
+};
+
+async function loadHands() {
+  try {
+    const base = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+    const m = await import(base + '/vision_bundle.mjs');
+    const files = await m.FilesetResolver.forVisionTasks(base + '/wasm');
+    hand = await m.HandLandmarker.createFromOptions(files, {
+      baseOptions:{modelAssetPath:'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task'},
+      runningMode:'VIDEO', numHands:1
+    });
+    handState = 'pinch ready';
+  } catch (e) { handState = 'pinch unavailable'; }
+}
+
+function checkPinch(t) {
+  if (!hand || v.readyState < 2 || t - lastHand < 80) return;
+  lastHand = t;
+  const p = hand.detectForVideo(v, t).landmarks[0];
+  if (!p) { pinched = false; return; }
+  const d = (a, b) => Math.hypot(p[a].x - p[b].x, (p[a].y - p[b].y) * v.videoHeight / v.videoWidth);
+  const r = d(4, 8) / d(0, 9);
+  if (!pinched && r < 0.3) { pinched = true; select(); }
+  else if (r > 0.5) pinched = false;
+}
+
+// Camera axes (right, up, forward) in world space, z = up
+function basis() {
+  if (!ori) return {r:[1,0,0], u:[0,0,1], f:[0,1,0]};
+  const k = Math.PI / 180, a = ori.alpha * k, b = ori.beta * k, y = ori.gamma * k;
+  const cA = Math.cos(a), sA = Math.sin(a), cB = Math.cos(b), sB = Math.sin(b), cY = Math.cos(y), sY = Math.sin(y);
+  const R = [
+    [cA*cY - sA*sB*sY, -sA*cB, cA*sY + sA*sB*cY],
+    [sA*cY + cA*sB*sY,  cA*cB, sA*sY - cA*sB*cY],
+    [-cB*sY, sB, cB*cY]
+  ];
+  const o = ((screen.orientation ? screen.orientation.angle : window.orientation) || 0) * k;
+  const mul = q => R.map(row => row[0]*q[0] + row[1]*q[1] + row[2]*q[2]);
+  return {r:mul([Math.cos(o), -Math.sin(o), 0]), u:mul([Math.sin(o), Math.cos(o), 0]), f:mul([0,0,-1])};
+}
+const dot = (a, b) => a[0]*b[0] + a[1]*b[1] + a[2]*b[2];
+const dir = (az, el) => [Math.sin(az)*Math.cos(el), Math.cos(az)*Math.cos(el), Math.sin(el)];
+
+function select() {
+  if (hover < 0) return;
+  fired = true;
+  const app = APPS[hover];
+  if (app.url) location.href = app.url; else yaw0 = null;
+}
+c.addEventListener('pointerdown', select);
+
+function loop(t) {
+  requestAnimationFrame(loop);
+  const dpr = Math.min(devicePixelRatio || 1, 2);
+  const W = innerWidth, H = innerHeight;
+  if (c.width !== Math.round(W*dpr) || c.height !== Math.round(H*dpr)) { c.width = Math.round(W*dpr); c.height = Math.round(H*dpr); }
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  g.fillStyle = '#000'; g.fillRect(0, 0, W, H);
+  if (H > W) { text('Turn your phone sideways', W/2, H/2, 20); return; }
+
+  const cam = basis();
+  if (yaw0 === null && (ori || !window.DeviceOrientationEvent)) yaw0 = Math.atan2(cam.f[0], cam.f[1]);
+  const w = W/2, F = w * 0.9;
+
+  // Tiles: two rows of three
+  const tiles = APPS.map((app, i) => {
+    const az = (yaw0 || 0) + ((i % 3) - 1) * 0.36, el = i < 3 ? 0.14 : -0.14;
+    const p = dir(az, el), z = dot(p, cam.f);
+    if (z < 0.3) return null;
+    const x = F*dot(p, cam.r)/z, y = -F*dot(p, cam.u)/z;
+    const q = dir(az + 0.01, el), zq = dot(q, cam.f);
+    const roll = Math.atan2(-F*dot(q, cam.u)/zq - y, F*dot(q, cam.r)/zq - x);
+    return {app, i, x, y, roll, s: F*0.3/z};
+  });
+
+  let now = -1;
+  for (const k of tiles) if (k && Math.abs(k.x) < k.s/2 && Math.abs(k.y) < k.s*0.4) now = k.i;
+  if (now !== hover) { hover = now; since = t; fired = false; }
+  const prog = hover < 0 ? 0 : Math.min((t - since)/DWELL, 1);
+  if (prog === 1 && !fired) select();
+  checkPinch(t);
+
+  for (let eye = 0; eye < 2; eye++) {
+    g.save();
+    g.beginPath(); g.rect(eye*w, 0, w, H); g.clip();
+    g.translate(eye*w + w/2, H/2);
+    if (v.videoWidth) {
+      const s = Math.max(w/v.videoWidth, H/v.videoHeight);
+      g.drawImage(v, -v.videoWidth*s/2, -v.videoHeight*s/2, v.videoWidth*s, v.videoHeight*s);
+    }
+    for (const k of tiles) {
+      if (!k) continue;
+      const on = k.i === hover, s = k.s * (on ? 1.12 : 1);
+      g.save(); g.translate(k.x, k.y); g.rotate(k.roll);
+      g.fillStyle = on ? 'rgba(79,124,255,.9)' : 'rgba(20,22,35,.7)';
+      g.beginPath();
+      if (g.roundRect) g.roundRect(-s/2, -s*0.4, s, s*0.8, s*0.15); else g.rect(-s/2, -s*0.4, s, s*0.8);
+      g.fill();
+      text(k.app.icon, 0, -s*0.08, s*0.32);
+      text(k.app.name, 0, s*0.25, s*0.15);
+      g.restore();
+    }
+    g.strokeStyle = '#fff'; g.lineWidth = 2;
+    g.beginPath(); g.arc(0, 0, 5, 0, 7); g.stroke();
+    if (prog > 0 && !fired) { g.beginPath(); g.arc(0, 0, 12, -Math.PI/2, -Math.PI/2 + prog*2*Math.PI); g.stroke(); }
+    text(ori ? handState : 'waiting for motion sensor', 0, H/2 - 30, 12);
+    g.restore();
+  }
+  g.fillStyle = '#000'; g.fillRect(w - 1, 0, 2, H);
+}
+function text(s, x, y, size) {
+  g.fillStyle = '#fff'; g.font = size + 'px -apple-system,sans-serif';
+  g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillText(s, x, y);
+}
+addEventListener('pageshow', () => { hover = -1; });
+</script>
+</body>
+</html>
